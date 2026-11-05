@@ -22,10 +22,12 @@ pub const Error = struct {
     tag: union(enum) {
         unexpected_token,
         missing_token: []const u8,
+        invalid_escape,
+        invalid_control,
+        invalid_utf8,
         wrong_field_style,
         wrong_field_separator: FieldKind,
         missing_value,
-        empty_dict_key,
         pub fn format(t: @This(), w: *Writer) !void {
             switch (t) {
                 .unexpected_token => {
@@ -33,6 +35,15 @@ pub const Error = struct {
                 },
                 .missing_token => |msg| {
                     try w.print("missing token: {s}", .{msg});
+                },
+                .invalid_escape => {
+                    try w.writeAll("invalid escape sequence");
+                },
+                .invalid_control => {
+                    try w.writeAll("invalid control byte");
+                },
+                .invalid_utf8 => {
+                    try w.writeAll("invalid utf8");
                 },
                 .wrong_field_separator => {
                     try w.writeAll("wrong field separator");
@@ -42,9 +53,6 @@ pub const Error = struct {
                 },
                 .missing_value => {
                     try w.writeAll("missing following value");
-                },
-                .empty_dict_key => {
-                    try w.writeAll("dict keys cannot be empty");
                 },
             }
         }
@@ -71,7 +79,8 @@ pub const Node = struct {
         array_element,
         @"union",
         @"enum",
-        bytes,
+        bytes_no_escapes,
+        bytes_escapes_or_invalid,
         bytes_multiline,
         integer,
         float,
@@ -103,7 +112,7 @@ pub const Node = struct {
                 => unreachable,
 
                 .@"enum" => .@"enum",
-                .bytes => .bytes,
+                .bytes_no_escapes, .bytes_escapes_or_invalid => .bytes,
                 .integer => .integer,
                 .float => .float,
                 .bool => .bool,
@@ -148,7 +157,7 @@ pub fn fieldName(ast: *const Ast, src: [:0]const u8, node_idx: u32) []const u8 {
     const txt = name_tok.loc.slice(src);
     return switch (name_tok.tag) {
         .identifier => txt[1..],
-        .bytes => txt[1 .. txt.len - 1],
+        .bytes_no_escapes, .bytes_escapes_or_invalid => txt[1 .. txt.len - 1],
         else => unreachable,
     };
 }
@@ -191,7 +200,7 @@ const Parser = struct {
             .parent_idx = 0,
         });
 
-        p.consume();
+        try p.consume();
         parse: switch (p.cur().tag) {
             .root => if (p.curIsEmpty()) switch (p.tok.tag) {
                 .identifier => switch (p.peek()) {
@@ -226,6 +235,7 @@ const Parser = struct {
                         .tag = .unexpected_token,
                         .main_location = p.tok.loc,
                     });
+                    try p.consume();
                     return p.finalize();
                 },
             },
@@ -234,7 +244,7 @@ const Parser = struct {
                 const peek_tok = if (p.tok.tag == .comma) p.peek() else p.tok.tag;
                 const next_is_field = switch (peek_tok) {
                     .eof, .eod => {
-                        if (p.tok.tag == .comma) p.consume();
+                        if (p.tok.tag == .comma) try p.consume();
                         p.cur().loc.end = p.tok.loc.start;
                         p.up();
                         assert(p.cur().tag == .root);
@@ -245,7 +255,7 @@ const Parser = struct {
                 };
 
                 if (next_is_field) {
-                    if (p.tok.tag == .comma) p.consume() else {
+                    if (p.tok.tag == .comma) try p.consume() else {
                         try p.err(.{
                             .tag = .{ .missing_token = "',' after field value" },
                             .main_location = p.prev_loc,
@@ -254,7 +264,7 @@ const Parser = struct {
                     try p.addChild(.struct_field);
                     continue :parse .struct_field;
                 } else {
-                    if (p.tok.tag == .comma) p.consume();
+                    if (p.tok.tag == .comma) try p.consume();
                     try p.err(.{
                         .tag = .unexpected_token,
                         .main_location = p.tok.loc,
@@ -274,7 +284,7 @@ const Parser = struct {
 
                 const next_is_field = switch (peek_tok) {
                     .rb => {
-                        if (p.tok.tag == .comma) p.consume() else {
+                        if (p.tok.tag == .comma) try p.consume() else {
                             const node = p.cur();
                             node.tag = switch (node.tag) {
                                 .struct_v_fixup => .struct_v_fixup,
@@ -284,19 +294,19 @@ const Parser = struct {
                             };
                         }
                         p.cur().loc.end = p.tok.loc.end;
-                        p.consume();
+                        try p.consume();
                         p.up();
                         continue :parse p.cur().tag;
                     },
                     .eof, .eod => {
-                        if (p.tok.tag == .comma) p.consume();
+                        if (p.tok.tag == .comma) try p.consume();
                         try p.err(.{
                             .tag = .{ .missing_token = "'}'" },
                             .main_location = p.tok.loc,
                         });
                         return p.finalize();
                     },
-                    .identifier, .bytes => true,
+                    .identifier, .bytes_no_escapes, .bytes_escapes_or_invalid => true,
                     else => false,
                 };
 
@@ -307,7 +317,7 @@ const Parser = struct {
                             .main_location = p.prev_loc,
                         });
                     }
-                    if (p.tok.tag == .comma) p.consume();
+                    if (p.tok.tag == .comma) try p.consume();
                     switch (p.cur().tag) {
                         .struct_h, .struct_v, .struct_v_fixup => {
                             try p.addChild(.struct_field);
@@ -320,7 +330,7 @@ const Parser = struct {
                         else => unreachable,
                     }
                 } else {
-                    if (p.tok.tag == .comma) p.consume();
+                    if (p.tok.tag == .comma) try p.consume();
                     try p.err(.{
                         .tag = .unexpected_token,
                         .main_location = p.tok.loc,
@@ -332,12 +342,7 @@ const Parser = struct {
             .struct_field, .dict_field => if (p.curIsEmpty()) {
                 switch (p.tok.tag) {
                     .identifier => {},
-                    .bytes => {
-                        if (p.tok.loc.end - p.tok.loc.start < 3) try p.err(.{
-                            .tag = .empty_dict_key,
-                            .main_location = p.tok.loc,
-                        });
-                    },
+                    .bytes_no_escapes, .bytes_escapes_or_invalid => {},
                     .eof, .eod => {
                         // we should not be able to get here without errors
                         assert(p.errors.items.len > 0);
@@ -350,7 +355,11 @@ const Parser = struct {
                 }
 
                 const style_mismatch = switch (p.cur().tag) {
-                    .struct_field => p.tok.tag == .bytes,
+                    .struct_field => switch (p.tok.tag) {
+                        .bytes_no_escapes, .bytes_escapes_or_invalid => true,
+                        .identifier => false,
+                        else => unreachable,
+                    },
                     .dict_field => p.tok.tag == .identifier,
                     else => unreachable,
                 };
@@ -366,7 +375,7 @@ const Parser = struct {
                     }
                 }
 
-                p.consume();
+                try p.consume();
                 switch (p.tok.tag) {
                     .colon, .eql => if (!style_mismatch) {
                         if ((p.cur().tag == .struct_field and p.tok.tag == .colon) or
@@ -407,7 +416,7 @@ const Parser = struct {
                     },
                 }
 
-                p.consume();
+                try p.consume();
                 try p.beginValue();
                 continue :parse p.cur().tag;
             } else {
@@ -425,9 +434,9 @@ const Parser = struct {
                 const peek_token = if (p.tok.tag == .comma) p.peek() else p.tok.tag;
                 switch (peek_token) {
                     .rsb => {
-                        if (p.tok.tag == .comma) p.consume() else p.cur().tag = .array_h;
+                        if (p.tok.tag == .comma) try p.consume() else p.cur().tag = .array_h;
                         p.cur().loc.end = p.tok.loc.end;
-                        p.consume();
+                        try p.consume();
                         p.up();
                         continue :parse p.cur().tag;
                     },
@@ -450,7 +459,7 @@ const Parser = struct {
                     });
                 }
 
-                if (p.tok.tag == .comma) p.consume();
+                if (p.tok.tag == .comma) try p.consume();
                 try p.addChild(.array_element);
                 try p.beginValue();
                 continue :parse p.cur().tag;
@@ -458,17 +467,23 @@ const Parser = struct {
             .array_element => {
                 assert(!p.curIsEmpty());
                 // missing commas are handled by the container
-                p.cur().loc.end = if (p.tok.tag == .comma) p.tok.loc.end else p.prev_loc.end;
+                p.cur().loc.end = if (p.tok.tag == .comma)
+                    p.tok.loc.end
+                else if (p.prev_loc.end < p.tok.loc.start)
+                    p.tok.loc.end
+                else
+                    p.prev_loc.end;
+
                 p.up();
                 continue :parse p.cur().tag;
             },
             .@"union" => if (p.curIsEmpty()) {
                 assert(p.tok.tag == .union_case);
-                p.consume();
+                try p.consume();
                 try p.beginValue();
                 continue :parse p.cur().tag;
             } else {
-                if (p.tok.tag == .rp) p.consume() else {
+                if (p.tok.tag == .rp) try p.consume() else {
                     try p.err(.{
                         .tag = .{ .missing_token = "')' after union value" },
                         .main_location = p.prev_loc,
@@ -478,7 +493,8 @@ const Parser = struct {
                 p.up();
                 continue :parse p.cur().tag;
             },
-            .bytes,
+            .bytes_no_escapes,
+            .bytes_escapes_or_invalid,
             .bytes_multiline,
             .integer,
             .float,
@@ -496,32 +512,37 @@ const Parser = struct {
         switch (p.tok.tag) {
             .dotlb => {
                 try p.addChild(.struct_v);
-                p.consume();
+                try p.consume();
                 return;
             },
             .lb => {
                 try p.addChild(.dict_v);
-                p.consume();
+                try p.consume();
                 return;
             },
             .lsb => {
                 try p.addChild(.array_v);
-                p.consume();
+                try p.consume();
                 return;
             },
             .union_case => {
                 try p.addChild(.@"union");
                 return;
             },
-            .bytes_line => {
+            .bytes_line, .bytes_line_invalid => {
                 try p.addChild(.bytes_multiline);
-                while (p.tok.tag == .bytes_line) p.consume();
+                while (p.tok.tag == .bytes_line or p.tok.tag == .bytes_line_invalid) try p.consume();
                 p.cur().loc.end = p.prev_loc.end;
                 p.up();
                 return;
             },
-            .bytes => {
-                try p.addChild(.bytes);
+            .bytes_no_escapes => {
+                try p.addChild(.bytes_no_escapes);
+                p.cur().loc.end = p.tok.loc.end;
+                p.up();
+            },
+            .bytes_escapes_or_invalid => {
+                try p.addChild(.bytes_escapes_or_invalid);
                 p.cur().loc.end = p.tok.loc.end;
                 p.up();
             },
@@ -530,7 +551,7 @@ const Parser = struct {
                 p.cur().loc.end = p.tok.loc.end;
                 p.up();
             },
-            .integer => {
+            .integer_bin, .integer_oct, .integer_dec, .integer_hex => {
                 try p.addChild(.integer);
                 p.cur().loc.end = p.tok.loc.end;
                 p.up();
@@ -556,7 +577,7 @@ const Parser = struct {
                 p.up();
             },
             else => {
-                if (p.tok.tag == .invalid) {
+                if (p.tok.tag == .invalid or p.tok.tag == .invalid_control) {
                     try p.err(.{
                         .tag = .unexpected_token,
                         .main_location = p.tok.loc,
@@ -576,7 +597,7 @@ const Parser = struct {
                 return;
             },
         }
-        p.consume();
+        try p.consume();
     }
 
     fn discardUntilRestart(p: *Parser) !void {
@@ -585,21 +606,21 @@ const Parser = struct {
             .braceless_struct => switch (p.tok.tag) {
                 .identifier, .eof, .eod => return,
                 else => {
-                    p.consume();
+                    try p.consume();
                     continue :discard .braceless_struct;
                 },
             },
             .struct_v => switch (p.tok.tag) {
                 .comma, .identifier, .rb, .eof, .eod => return,
                 else => {
-                    p.consume();
+                    try p.consume();
                     continue :discard .struct_v;
                 },
             },
             .dict_v, .struct_v_fixup => switch (p.tok.tag) {
-                .comma, .bytes, .rb, .eof, .eod => return,
+                .comma, .bytes_no_escapes, .bytes_escapes_or_invalid, .rb, .eof, .eod => return,
                 else => {
-                    p.consume();
+                    try p.consume();
                     continue :discard .dict_v;
                 },
             },
@@ -612,13 +633,13 @@ const Parser = struct {
                     p.up();
                     continue :discard p.cur().tag;
                 },
-                .identifier, .bytes, .rb => {
+                .identifier, .bytes_no_escapes, .bytes_escapes_or_invalid, .rb => {
                     p.cur().loc.end = p.tok.loc.start;
                     p.up();
                     continue :discard p.cur().tag;
                 },
                 else => {
-                    p.consume();
+                    try p.consume();
                     // it's fine if we forget we were originally
                     // in a dict field as the handling is the same
                     // and p.up() will make us remember again when
@@ -635,7 +656,7 @@ const Parser = struct {
                     continue :discard p.cur().tag;
                 },
                 else => {
-                    p.consume();
+                    try p.consume();
                     continue :discard .array_v;
                 },
             },
@@ -652,13 +673,14 @@ const Parser = struct {
             .@"union" => switch (p.tok.tag) {
                 .rp, .eof, .eod => return,
                 else => {
-                    p.consume();
+                    try p.consume();
                     continue :discard .@"union";
                 },
             },
             .struct_h, .dict_h, .array_h => unreachable,
             .@"enum",
-            .bytes,
+            .bytes_no_escapes,
+            .bytes_escapes_or_invalid,
             .bytes_multiline,
             .integer,
             .float,
@@ -679,11 +701,31 @@ const Parser = struct {
         return p.node_idx == p.nodes.items.len - 1;
     }
 
-    fn consume(p: *Parser) void {
+    fn consume(p: *Parser) error{OutOfMemory}!void {
         assert(p.tok.tag != .eof);
         assert(p.tok.tag != .eod);
         p.prev_loc = p.tok.loc;
         p.tok = p.tokenizer.next(p.src, true);
+        retry: switch (p.tok.tag) {
+            else => {},
+            .invalid_control => {
+                try p.err(.{ .tag = .invalid_control, .main_location = p.tok.loc });
+                p.tok = p.tokenizer.next(p.src, true);
+                continue :retry p.tok.tag;
+            },
+            .bytes_escapes_or_invalid, .bytes_line_invalid, .comment_line => {
+                if (p.tokenizer.first_invalid.start != 0) {
+                    try p.err(.{
+                        .tag = switch (p.src[p.tokenizer.first_invalid.start]) {
+                            '\\' => .invalid_escape,
+                            0...0x1f => .invalid_control,
+                            else => .invalid_utf8,
+                        },
+                        .main_location = p.tokenizer.first_invalid,
+                    });
+                }
+            },
+        }
         // log.debug("new tok: [{t}] '{s}'", .{ p.tok.tag, p.tok.loc.slice(p.src) });
     }
 
@@ -726,16 +768,18 @@ const Parser = struct {
         p.node_idx = p.cur().parent_idx;
     }
 
-    fn err(p: *Parser, e: Error) !void {
+    fn err(p: *Parser, e: Error) error{OutOfMemory}!void {
         // log.debug("err: {any}", .{e});
         switch (e.tag) {
             .wrong_field_separator,
             .wrong_field_style,
+            .invalid_escape,
+            .invalid_control,
+            .invalid_utf8,
             => {},
             .unexpected_token,
             .missing_token,
             .missing_value,
-            .empty_dict_key,
             => p.has_syntax_errors = true,
         }
         try p.errors.append(p.gpa, e);
@@ -795,7 +839,8 @@ pub const Iterator = struct {
                 switch (it.nodes[idx].tag) {
                     .bytes_multiline,
                     .@"enum",
-                    .bytes,
+                    .bytes_no_escapes,
+                    .bytes_escapes_or_invalid,
                     .integer,
                     .float,
                     .bool,
@@ -834,7 +879,8 @@ pub const Iterator = struct {
                 const no_exit = switch (from_node.tag) {
                     .bytes_multiline,
                     .@"enum",
-                    .bytes,
+                    .bytes_no_escapes,
+                    .bytes_escapes_or_invalid,
                     .integer,
                     .float,
                     .bool,
@@ -1254,11 +1300,19 @@ pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Wr
                         const field_name = t.next(src, true);
                         const field_separator = t.next(src, true);
                         if (fixupApplies(next_fixup, field_name.loc.start)) {
-                            assert(field_name.tag == switch (parent_tag) {
-                                .braceless_struct, .struct_h, .struct_v, .struct_v_fixup => Token.Tag.bytes,
-                                .dict_v, .dict_h => Token.Tag.identifier,
+                            assert(switch (parent_tag) {
+                                .braceless_struct,
+                                .struct_h,
+                                .struct_v,
+                                .struct_v_fixup,
+                                => switch (field_name.tag) {
+                                    .bytes_no_escapes, .bytes_escapes_or_invalid => true,
+                                    else => unreachable,
+                                },
+                                .dict_v, .dict_h => field_name.tag == Token.Tag.identifier,
                                 else => unreachable,
                             });
+
                             switch (parent_tag) {
                                 .braceless_struct, .struct_h, .struct_v, .struct_v_fixup => {
                                     const slice = field_name.loc.slice(src);
@@ -1280,13 +1334,16 @@ pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Wr
 
                             next_fixup = ast.nextFixup(next_fixup.?.idx);
                         } else {
-                            assert(field_name.tag == switch (parent_tag) {
+                            assert(switch (parent_tag) {
                                 .braceless_struct,
                                 .struct_h,
                                 .struct_v,
                                 .struct_v_fixup,
-                                => Token.Tag.identifier,
-                                .dict_v, .dict_h => Token.Tag.bytes,
+                                => field_name.tag == Token.Tag.identifier,
+                                .dict_v, .dict_h => switch (field_name.tag) {
+                                    .bytes_no_escapes, .bytes_escapes_or_invalid => true,
+                                    else => unreachable,
+                                },
                                 else => unreachable,
                             });
                             try r.token(field_name);
@@ -1350,7 +1407,8 @@ pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Wr
                         try renderComments(&at_newline, indent, node.loc.end, src, &r, w);
                     },
                     .@"enum",
-                    .bytes,
+                    .bytes_no_escapes,
+                    .bytes_escapes_or_invalid,
                     .integer,
                     .float,
                     .bool,
@@ -1429,7 +1487,8 @@ pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Wr
                 .missing_value,
                 .bytes_multiline,
                 .@"enum",
-                .bytes,
+                .bytes_no_escapes,
+                .bytes_escapes_or_invalid,
                 .integer,
                 .float,
                 .bool,
@@ -1592,6 +1651,67 @@ test "frontmatter - complex" {
 }
 
 test "multiline in union" {
+    const case =
+        \\.foo = [
+        \\    .myunion(
+        \\        \\arstarst
+        \\        \\arstarst
+        \\        \\arstarst
+        \\    ),
+        \\],
+        \\
+    ;
+
+    const ast = try Ast.init(std.testing.allocator, case, .{});
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectFmt(case, "{f}", .{ast.fmt(case, .plain)});
+}
+
+test "byte escapes" {
+    const case =
+        \\[
+        //   seven invalid escapes
+        \\    "\a",
+        \\    "\xf",
+        \\    "\x",
+        \\    "\ufff",
+        \\    "\uff",
+        \\    "\uf",
+        \\    "\u",
+        // some valid escapes
+        \\    "\u0000",
+        \\    "\uffff",
+        \\    "\u0000zzzz",
+        \\    "\uffffzzzz",
+        \\    "zzz\u0000zzzz",
+        \\    "zzz\uffffzzzz",
+        \\    "\x00",
+        \\    "\xff",
+        \\    "\x00zzzz",
+        \\    "\xffzzzz",
+        \\    "zzz\x00zzzz",
+        \\    "zzz\xffzzzz",
+        \\    "\"",
+        \\    "\b",
+        \\    "\\",
+        \\    "\"x",
+        \\    "\bo",
+        \\    "\\\\",
+        \\]
+        \\
+    ;
+
+    const ast = try Ast.init(std.testing.allocator, case, .{});
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectFmt(case, "{f}", .{ast.fmt(case, .plain)});
+
+    try std.testing.expectEqual(7, ast.errors.len);
+    for (ast.errors) |err| {
+        try std.testing.expect(err.tag == .invalid_escape);
+    }
+}
+
+test "syntax error" {
     const case =
         \\.foo = [
         \\    .myunion(

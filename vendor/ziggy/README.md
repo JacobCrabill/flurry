@@ -4,13 +4,13 @@ The core [ziggy](https://github.com/kristoff-it/ziggy) parser, used by
 `src/lib/config.zig` to load `.cfg.ziggy` input files.
 
 - **Upstream:** https://github.com/kristoff-it/ziggy
-- **Commit:** `06d7ce8df16974e0ee7f897db50784d84f6b9f32` (`v0.2.0-1-g06d7ce8`, 2026-07-15)
+- **Commit:** `7fc62a537ba3e3a84287025b5b794e0cfaadef2f` (`v0.3.0`, 2026-10-28)
 - **License:** MIT, see `LICENSE`
 
-Vendored because upstream at this commit does not build with the Zig version
-this project targets (`0.17.0-dev.1454`), and its `build.zig` drags in the CLI
-and LSP (`lsp_kit`, `known_folders`, `afl_kit`), none of which we use and some
-of which do not compile either.
+Vendored because upstream's parser still carries bugs we patch locally (see
+below), and its `build.zig` drags in the CLI and LSP (`lsp_kit`,
+`known_folders`, `afl_kit`), none of which we use. Upstream `v0.3.0` targets
+Zig `0.17.0`, as does this project.
 
 ## What is here
 
@@ -35,7 +35,10 @@ Upstream's own test suite came along with these files and runs via
 ## Local changes
 
 Every edit is marked in-place with a `VENDOR FIX` or `VENDOR ADDITION`
-comment. Grep for those before merging an upstream update.
+comment. Grep for those before merging an upstream update. All of them were
+still needed as of `v0.3.0`; when merging that release, the only adjustment was
+adding `try` to the `d.next()` calls in `deserializeFixedList` (upstream made
+`next()` return an error union for escape/UTF-8 validation).
 
 ### `Deserializer.zig`
 

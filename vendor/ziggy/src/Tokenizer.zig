@@ -1,8 +1,15 @@
 const Tokenizer = @This();
 
 const std = @import("std");
+const assert = std.debug.assert;
+const Writer = std.Io.Writer;
 
 delimiter: std.meta.Tag(Delimiter),
+// Set to a location within a bytes token when an invalid escape sequence /
+// invalid control byte / invalid utf8 is found. Note that the string might
+// contain more than one invalid byte sequence, but the tokenizer will only
+// annotate the first one.
+first_invalid: Token.Loc = .zero,
 lines: u32,
 idx: u32,
 
@@ -16,8 +23,8 @@ pub const Delimiter = union(enum) {
     /// offset and continue until the specified delimiter is encountered.
     ///
     /// The starting offset must be set to *AFTER* the opening delimiter (which
-    /// might or might not be the same as the closing delimiter, and since it's
-    /// on you to parse it, it makes no difference).
+    /// is considered a semantic construct of the outer language and thus is
+    /// on users to parse).
     ///
     /// The Ziggy tokenizer will start tokenizing from this position and you
     /// won't need to adjust any offset / line count in error messages.
@@ -46,6 +53,7 @@ pub const Token = struct {
 
     pub const Tag = enum {
         invalid,
+        invalid_control,
         comma,
         eql,
         colon,
@@ -57,9 +65,14 @@ pub const Token = struct {
         rsb,
         identifier,
         union_case,
-        bytes,
+        bytes_no_escapes,
+        bytes_escapes_or_invalid,
         bytes_line,
-        integer,
+        bytes_line_invalid,
+        integer_bin,
+        integer_oct,
+        integer_hex,
+        integer_dec,
         float,
         nan,
         pos_inf,
@@ -76,12 +89,18 @@ pub const Token = struct {
                 .comment_line,
                 .eod,
                 .eof,
-                .bytes,
+                .bytes_no_escapes,
+                .bytes_escapes_or_invalid,
                 .bytes_line,
-                .integer,
+                .bytes_line_invalid,
+                .integer_bin,
+                .integer_oct,
+                .integer_hex,
+                .integer_dec,
                 .float,
                 .union_case,
                 .invalid,
+                .invalid_control,
                 .identifier,
                 => unreachable,
                 .comma => ",",
@@ -120,13 +139,14 @@ pub const Token = struct {
             return switch (t) {
                 .eof,
                 .invalid,
+                .invalid_control,
                 .union_case, // we always split it
                 => unreachable,
                 .comma, .eql, .colon, .rp, .dotlb, .lb, .rb, .lsb, .rsb => .punctuation,
                 .comment_line => .comment_line,
-                .bytes => .bytes,
-                .bytes_line => .bytes_line,
-                .integer => .integer,
+                .bytes_no_escapes, .bytes_escapes_or_invalid => .bytes,
+                .bytes_line, .bytes_line_invalid => .bytes_line,
+                .integer_bin, .integer_oct, .integer_hex, .integer_dec => .integer,
                 .float, .nan, .pos_inf, .neg_inf => .float,
                 .identifier => .identifier,
                 .null => .null,
@@ -140,12 +160,16 @@ pub const Token = struct {
         start: u32,
         end: u32,
 
+        pub const zero: Loc = .{ .start = 0, .end = 0 };
+
         pub fn slice(loc: Loc, src: [:0]const u8) []const u8 {
             return src[loc.start..loc.end];
         }
 
         pub const Line = struct { line: []const u8, start: u32 };
         pub fn line(loc: Loc, src: []const u8) Line {
+            if (src.len < 2) return .{ .line = "", .start = 0 };
+
             var idx = @min(loc.start, src.len - 2);
             const s = while (idx > 0) : (idx -= 1) {
                 if (src[idx] == '\n') break idx + 1;
@@ -154,7 +178,7 @@ pub const Token = struct {
             idx = loc.end;
             const e = while (idx < src.len) : (idx += 1) {
                 if (src[idx] == '\n') break idx;
-            } else src.len - 1;
+            } else src.len;
 
             return .{ .line = src[s..e], .start = s };
         }
@@ -170,7 +194,6 @@ pub const Token = struct {
         };
 
         pub fn getSelection(loc: Loc, code: [:0]const u8) Selection {
-            //TODO: ziglyph
             var selection: Selection = .{
                 .start = .{ .line = 1, .col = 1 },
                 .end = undefined,
@@ -193,18 +216,116 @@ pub const Token = struct {
             return selection;
         }
     };
+
+    /// Must be called on a .bytes_escapes_or_invalid token. Asserts that all
+    /// escape sequences are valid.
+    pub fn parseBytesWithEscapes(t: Token, src: [:0]const u8, w: *Writer) Writer.Error!void {
+        const quoted_slice = t.loc.slice(src);
+
+        assert(t.tag == .bytes_escapes_or_invalid);
+        assert(quoted_slice.len >= 4);
+        assert(quoted_slice[0] == '"');
+        assert(quoted_slice[quoted_slice.len - 1] == '"');
+
+        const slice = quoted_slice[1 .. quoted_slice.len - 1];
+
+        var last_slash_idx: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, slice, last_slash_idx, '\\')) |slash_idx| {
+            try w.writeAll(slice[last_slash_idx..slash_idx]);
+            last_slash_idx = slash_idx + 2;
+            switch (slice[slash_idx + 1]) {
+                else => unreachable,
+                '"' => try w.writeByte('"'),
+                '\\' => try w.writeByte('\\'),
+                '/' => try w.writeByte('/'),
+                'b' => try w.writeByte(0x08),
+                'f' => try w.writeByte(0x0c),
+                'r' => try w.writeByte('\r'),
+                'n' => try w.writeByte('\n'),
+                't' => try w.writeByte('\t'),
+                'x' => {
+                    var value: u8 = 0;
+
+                    last_slash_idx += 2;
+                    for (slice[slash_idx + 2 .. last_slash_idx]) |digit| switch (digit) {
+                        '0'...'9' => {
+                            value *= 16;
+                            value += digit - '0';
+                        },
+                        'a'...'f' => {
+                            value *= 16;
+                            value += digit - 'a' + 10;
+                        },
+                        'A'...'F' => {
+                            value *= 16;
+                            value += digit - 'A' + 10;
+                        },
+                        else => unreachable,
+                    };
+
+                    try w.writeByte(value);
+                },
+                'u' => {
+                    var value: u32 = 0;
+
+                    last_slash_idx += 4;
+                    for (slice[slash_idx + 2 .. last_slash_idx]) |digit| switch (digit) {
+                        '0'...'9' => {
+                            value *= 16;
+                            value += digit - '0';
+                        },
+                        'a'...'f' => {
+                            value *= 16;
+                            value += digit - 'a' + 10;
+                        },
+                        'A'...'F' => {
+                            value *= 16;
+                            value += digit - 'A' + 10;
+                        },
+                        else => unreachable,
+                    };
+
+                    if (value > 0x10ffff) {
+                        try w.writeAll("�");
+                        continue;
+                    }
+
+                    var buf: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(@intCast(value), &buf) catch {
+                        try w.writeAll("�");
+                        continue;
+                    };
+
+                    try w.writeAll(buf[0..len]);
+                },
+            }
+        }
+
+        assert(last_slash_idx != 0); // call only on bytes_escapes_or_invalid!
+        try w.writeAll(slice[last_slash_idx..]);
+    }
 };
 
 const State = enum {
     start,
     builtin,
     identifier,
-    number,
+    integral_start,
+    integral_leading_zero,
+    integral_end,
+    integer_bin,
+    integer_oct,
+    integer_hex,
+    float_fraction,
+    float_exponent_start,
+    float_exponent_end,
     bytes,
-    line_bytes_start,
-    bytes_line,
+    bytes_escape,
+    bytes_escape_hex_digits,
+    bytes_line_start,
+    bytes_line_end,
     comment_start,
-    comment,
+    comment_end,
     invalid,
 };
 
@@ -219,6 +340,12 @@ pub fn init(delimiter: Delimiter) Tokenizer {
     };
 }
 
+/// When obtaining a 'bytes_escapes_or_invalid' or a 'bytes_line_invalid' token,
+/// the caller can inspect 'first_invalid' to know if the token contains
+/// any invalid sequence or any invalid control byte.Note that only the
+/// first invalid sequence / control byte will be tracked. If
+/// 'first_invalid.start' is 0 then the string is valid and requires no
+/// further validation.
 pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
     var tok: Token = .{
         .tag = undefined,
@@ -228,23 +355,41 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
         },
     };
 
+    // Used to detect misplaced underscores in numeric literals.
+    var last_was_digit = true;
+
+    // Used to count the number of hex digits in a bytes escape sequence.
+    var bytes_escape_hex_digits: u8 = undefined;
+
+    // Used to track the beginning of a bytes escape sequence.
+    var bytes_escape_start: u32 = 0;
+
     // defer std.debug.print("returning '{s}' {t} \n", .{ tok.loc.slice(src), tok.tag });
     state: switch (State.start) {
         .start => switch (src[t.idx]) {
             0 => {
-                tok.tag = .eof;
-                tok.loc.start = @intCast(src.len); // code.len may == 0
-                tok.loc.end = @intCast(src.len);
+                tok.loc.start = t.idx;
+                if (t.idx < src.len) {
+                    t.idx += 1;
+                    tok.tag = .invalid_control;
+                } else {
+                    tok.tag = .eof;
+                }
+                tok.loc.end = t.idx;
                 return tok;
             },
-            ' ', '\t', '\r' => {
+
+            0x1...'\t' - 1, '\n' + 1...0x1f => {
                 t.idx += 1;
-                tok.loc.start += 1;
-                continue :state .start;
+                tok.tag = .invalid_control;
+                tok.loc.end = t.idx;
+                return tok;
             },
-            '\n' => {
+
+            ' ', '\t', '\n' => {
+                if (src[t.idx] == '\n') t.lines += 1;
+
                 t.idx += 1;
-                t.lines += 1;
                 tok.loc.start += 1;
                 continue :state .start;
             },
@@ -298,25 +443,34 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
             },
             '.' => {
                 t.idx += 1;
-                if (src[t.idx] != '{') continue :state .identifier;
-
-                t.idx += 1;
-                tok.tag = .dotlb;
-                tok.loc.end = t.idx;
-                return tok;
+                switch (src[t.idx]) {
+                    '{' => {
+                        t.idx += 1;
+                        tok.tag = .dotlb;
+                        tok.loc.end = t.idx;
+                        return tok;
+                    },
+                    '0'...'9' => {
+                        t.idx += 1;
+                        tok.tag = .invalid;
+                        tok.loc.end = t.idx;
+                        return tok;
+                    },
+                    else => continue :state .identifier,
+                }
             },
-
             '0'...'9' => {
-                t.idx += 1;
-                continue :state .number;
+                // reconsume
+                continue :state .integral_start;
             },
             '"' => {
                 t.idx += 1;
+                t.first_invalid = .zero;
                 continue :state .bytes;
             },
             '\\' => {
                 t.idx += 1;
-                continue :state .line_bytes_start;
+                continue :state .bytes_line_start;
             },
             '/' => {
                 t.idx += 1;
@@ -340,7 +494,17 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                     return tok;
                 }
 
-                continue :state .number;
+                t.idx += 1;
+                switch (src[t.idx]) {
+                    '0'...'9' => {
+                        continue :state .integral_start;
+                    },
+                    else => {
+                        tok.tag = .invalid;
+                        tok.loc.end = t.idx;
+                        return tok;
+                    },
+                }
             },
             '`' => {
                 if (t.delimiter == .backticks and std.mem.startsWith(u8, src[t.idx..], "```")) {
@@ -413,67 +577,401 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                 return tok;
             },
         },
-
-        .number => switch (src[t.idx]) {
-            '0'...'9', '.', '_', '-', '+', 'e', 'E' => {
+        .integral_start => switch (src[t.idx]) {
+            '0' => {
                 t.idx += 1;
-                continue :state .number;
+                continue :state .integral_leading_zero;
+            },
+            '1'...'9' => {
+                t.idx += 1;
+                continue :state .integral_end;
+            },
+            else => unreachable, // lookahead is expected before entering this state
+        },
+
+        .integral_leading_zero => switch (src[t.idx]) {
+            'b' => {
+                t.idx += 1;
+                continue :state .integer_bin;
+            },
+            'o' => {
+                t.idx += 1;
+                continue :state .integer_oct;
+            },
+            'x' => {
+                t.idx += 1;
+                continue :state .integer_hex;
+            },
+            '.' => {
+                t.idx += 1;
+                last_was_digit = false;
+                continue :state .float_fraction;
+            },
+            'e', 'E' => {
+                t.idx += 1;
+                continue :state .float_exponent_start;
             },
             else => {
-                t.finishNumber(&tok, src);
+                tok.tag = .integer_dec;
+                tok.loc.end = t.idx;
+                return tok;
+            },
+        },
+
+        .integral_end => switch (src[t.idx]) {
+            '.' => {
+                t.idx += 1;
+                last_was_digit = false;
+                continue :state .float_fraction;
+            },
+            '0'...'9' => {
+                t.idx += 1;
+                last_was_digit = true;
+                continue :state .integral_end;
+            },
+            '_' => {
+                if (!last_was_digit) {
+                    t.idx += 1;
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                t.idx += 1;
+                last_was_digit = false;
+                continue :state .integral_end;
+            },
+            'e', 'E' => {
+                if (!last_was_digit) {
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                t.idx += 1;
+                continue :state .float_exponent_start;
+            },
+            else => {
+                if (!last_was_digit) {
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                tok.tag = .integer_dec;
+                tok.loc.end = t.idx;
+                return tok;
+            },
+        },
+
+        .integer_bin => switch (src[t.idx]) {
+            '0'...'1' => {
+                t.idx += 1;
+                last_was_digit = true;
+                continue :state .integer_bin;
+            },
+            '_' => {
+                if (!last_was_digit) {
+                    t.idx += 1;
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                t.idx += 1;
+                last_was_digit = false;
+                continue :state .integer_bin;
+            },
+            else => {
+                if (!last_was_digit) {
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                tok.tag = .integer_bin;
+                tok.loc.end = t.idx;
+                return tok;
+            },
+        },
+
+        .integer_oct => switch (src[t.idx]) {
+            '0'...'7' => {
+                t.idx += 1;
+                last_was_digit = true;
+                continue :state .integer_oct;
+            },
+            '_' => {
+                if (!last_was_digit) {
+                    t.idx += 1;
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                t.idx += 1;
+                last_was_digit = false;
+                continue :state .integer_oct;
+            },
+            else => {
+                if (!last_was_digit) {
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                tok.tag = .integer_oct;
+                tok.loc.end = t.idx;
+                return tok;
+            },
+        },
+
+        .integer_hex => switch (src[t.idx]) {
+            '0'...'9', 'a'...'f', 'A'...'F' => {
+                t.idx += 1;
+                last_was_digit = true;
+                continue :state .integer_hex;
+            },
+            '_' => {
+                if (!last_was_digit) {
+                    t.idx += 1;
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                t.idx += 1;
+                last_was_digit = false;
+                continue :state .integer_hex;
+            },
+            else => {
+                if (!last_was_digit) {
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                tok.tag = .integer_hex;
+                tok.loc.end = t.idx;
+                return tok;
+            },
+        },
+
+        .float_fraction => switch (src[t.idx]) {
+            '0'...'9' => {
+                t.idx += 1;
+                last_was_digit = true;
+                continue :state .float_fraction;
+            },
+            '_' => {
+                if (!last_was_digit) {
+                    t.idx += 1;
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                t.idx += 1;
+                last_was_digit = false;
+                continue :state .float_fraction;
+            },
+            'e', 'E' => {
+                if (!last_was_digit) {
+                    // NOTE: this check should remain even if we delete underscore support!
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+                t.idx += 1;
+                continue :state .float_exponent_start;
+            },
+            else => {
+                if (!last_was_digit) {
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                tok.tag = .float;
+                tok.loc.end = t.idx;
+                return tok;
+            },
+        },
+
+        .float_exponent_start => switch (src[t.idx]) {
+            '-', '+' => {
+                t.idx += 1;
+                last_was_digit = false;
+                continue :state .float_exponent_end;
+            },
+            '0'...'9' => {
+                t.idx += 1;
+                // (unnecessary) last_was_digit = true;
+                continue :state .float_exponent_end;
+            },
+            else => {
+                tok.tag = .invalid;
+                tok.loc.end = t.idx;
+                return tok;
+            },
+        },
+        .float_exponent_end => switch (src[t.idx]) {
+            '0'...'9' => {
+                t.idx += 1;
+                last_was_digit = true;
+                continue :state .float_exponent_end;
+            },
+            else => {
+                if (!last_was_digit) {
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
+                tok.tag = .float;
+                tok.loc.end = t.idx;
                 return tok;
             },
         },
 
         .bytes => switch (src[t.idx]) {
             0 => {
-                tok.tag = .invalid;
-                tok.loc.end = t.idx;
-                return tok;
+                if (t.idx < src.len) {
+                    if (t.first_invalid.start == 0) {
+                        t.first_invalid = .{
+                            .start = t.idx,
+                            .end = t.idx + 1,
+                        };
+                    }
+                    t.idx += 1;
+                    continue :state .bytes;
+                } else {
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
             },
             '\n' => {
                 t.lines += 1;
                 tok.tag = .invalid;
                 tok.loc.end = t.idx;
-                t.idx += 1;
                 return tok;
             },
 
-            '"' => {
-                {
-                    const slice = src[0..t.idx];
-                    t.idx += 1;
-                    if (!evenSlashes(slice)) continue :state .bytes;
+            0x1...'\t', '\n' + 1...0x1f => {
+                if (t.first_invalid.start == 0) {
+                    t.first_invalid = .{
+                        .start = t.idx,
+                        .end = t.idx + 1,
+                    };
                 }
+                t.idx += 1;
+                continue :state .bytes;
+            },
 
-                const slice = src[tok.loc.start..t.idx];
-                var discard: std.Io.Writer.Discarding = .init(&.{});
-                const tag: Token.Tag = switch (std.zig.string_literal.parseWrite(
-                    &discard.writer,
-                    slice,
-                ) catch std.zig.string_literal.Result{ .failure = .empty_char_literal }) {
-                    .success => .bytes,
-                    .failure => .invalid,
-                };
+            '\\' => {
+                bytes_escape_start = t.idx;
+                t.idx += 1;
+                continue :state .bytes_escape;
+            },
 
-                tok.tag = tag;
+            '"' => {
+                t.idx += 1;
+                tok.tag = if (bytes_escape_start == 0 and t.first_invalid.start == 0)
+                    .bytes_no_escapes
+                else
+                    .bytes_escapes_or_invalid;
                 tok.loc.end = t.idx;
                 return tok;
             },
 
             else => {
-                t.idx += 1;
+                const len = if (src[t.idx] > 127) blk: {
+                    const len = std.unicode.utf8ByteSequenceLength(src[t.idx]) catch {
+                        if (t.first_invalid.start == 0) {
+                            t.first_invalid = .{
+                                .start = t.idx,
+                                .end = t.idx + 1,
+                            };
+                        }
+
+                        break :blk 1;
+                    };
+                    if (!std.unicode.utf8ValidateSlice(src[t.idx..][0..len])) {
+                        if (t.first_invalid.start == 0) {
+                            t.first_invalid = .{
+                                .start = t.idx,
+                                .end = t.idx + len,
+                            };
+                        }
+                    }
+
+                    break :blk len;
+                } else 1;
+
+                t.idx += len;
                 continue :state .bytes;
             },
         },
 
-        .line_bytes_start => switch (src[t.idx]) {
+        .bytes_escape => switch (src[t.idx]) {
+            '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {
+                t.idx += 1;
+                continue :state .bytes;
+            },
+            'u' => {
+                t.idx += 1;
+                bytes_escape_hex_digits = 4;
+                continue :state .bytes_escape_hex_digits;
+            },
+            'x' => {
+                t.idx += 1;
+                bytes_escape_hex_digits = 2;
+                continue :state .bytes_escape_hex_digits;
+            },
+            else => {
+                if (t.first_invalid.start == 0) {
+                    t.first_invalid = .{
+                        .start = t.idx - 1,
+                        .end = t.idx,
+                    };
+                }
+                continue :state .bytes;
+            },
+        },
+
+        .bytes_escape_hex_digits => switch (src[t.idx]) {
+            '0'...'9', 'a'...'f', 'A'...'F' => {
+                t.idx += 1;
+                bytes_escape_hex_digits -= 1;
+                if (bytes_escape_hex_digits == 0) {
+                    continue :state .bytes;
+                }
+                continue :state .bytes_escape_hex_digits;
+            },
+            else => {
+                if (t.first_invalid.start == 0) {
+                    t.first_invalid = .{
+                        .start = bytes_escape_start,
+                        .end = t.idx,
+                    };
+                }
+                continue :state .bytes;
+            },
+        },
+
+        .bytes_line_start => switch (src[t.idx]) {
             '\\' => {
                 t.idx += 1;
-                continue :state .bytes_line;
+                continue :state .bytes_line_end;
             },
             0 => {
-                tok.tag = .invalid;
+                if (t.idx < src.len) {
+                    t.idx += 1;
+                    tok.tag = .invalid_control;
+                } else {
+                    tok.tag = .invalid;
+                }
                 tok.loc.end = t.idx;
                 return tok;
             },
@@ -482,29 +980,87 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                 continue :state .invalid;
             },
         },
-        .bytes_line => switch (src[t.idx]) {
+        .bytes_line_end => switch (src[t.idx]) {
             0 => {
-                tok.tag = .bytes_line;
-                tok.loc.end = t.idx;
-                return tok;
+                if (t.idx < src.len) {
+                    if (t.first_invalid.start == 0) {
+                        t.first_invalid = .{
+                            .start = t.idx,
+                            .end = t.idx + 1,
+                        };
+                    }
+                    t.idx += 1;
+                    continue :state .bytes_line_end;
+                } else {
+                    tok.tag = if (t.first_invalid.start == 0)
+                        .bytes_line
+                    else
+                        .bytes_line_invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
             },
+            // All control bytes except [\t\n].
+            0x1...'\t' - 1, '\n' + 1...0x1f => {
+                if (t.first_invalid.start == 0) {
+                    t.first_invalid = .{
+                        .start = t.idx,
+                        .end = t.idx + 1,
+                    };
+                }
+                t.idx += 1;
+                continue :state .bytes_line_end;
+            },
+
             '\n' => {
-                tok.tag = .bytes_line;
+                tok.tag = if (t.first_invalid.start == 0)
+                    .bytes_line
+                else
+                    .bytes_line_invalid;
                 tok.loc.end = t.idx;
                 t.lines += 1;
                 t.idx += 1;
                 return tok;
             },
             else => {
-                t.idx += 1;
-                continue :state .bytes_line;
+                // Includes '\t'
+
+                const len = if (src[t.idx] > 127) blk: {
+                    const len = std.unicode.utf8ByteSequenceLength(src[t.idx]) catch {
+                        if (t.first_invalid.start == 0) {
+                            t.first_invalid = .{
+                                .start = t.idx,
+                                .end = t.idx + 1,
+                            };
+                        }
+                        break :blk 1;
+                    };
+                    if (!std.unicode.utf8ValidateSlice(src[t.idx..][0..len])) {
+                        if (t.first_invalid.start == 0) {
+                            t.first_invalid = .{
+                                .start = t.idx,
+                                .end = t.idx + len,
+                            };
+                        }
+                    }
+
+                    break :blk len;
+                } else 1;
+
+                t.idx += len;
+                continue :state .bytes_line_end;
             },
         },
 
         .comment_start => switch (src[t.idx]) {
-            '/' => continue :state .comment,
+            '/' => continue :state .comment_end,
             0 => {
-                tok.tag = .invalid;
+                if (t.idx < src.len) {
+                    t.idx += 1;
+                    tok.tag = .invalid_control;
+                } else {
+                    tok.tag = .invalid;
+                }
                 tok.loc.end = t.idx;
                 return tok;
             },
@@ -513,8 +1069,19 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                 continue :state .invalid;
             },
         },
-        .comment => switch (src[t.idx]) {
+        .comment_end => switch (src[t.idx]) {
             0 => {
+                if (t.idx < src.len) {
+                    if (t.first_invalid.start == 0) {
+                        t.first_invalid = .{
+                            .start = t.idx,
+                            .end = t.idx + 1,
+                        };
+                    }
+                    t.idx += 1;
+                    continue :state .comment_end;
+                }
+
                 if (!skip_comments) {
                     tok.loc.end = t.idx;
                     tok.tag = .comment_line;
@@ -523,6 +1090,13 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
 
                 tok.tag = .eof;
                 tok.loc.start = t.idx - 1;
+                tok.loc.end = t.idx;
+                return tok;
+            },
+            // All control bytes except [\t\n].
+            0x1...'\t' - 1, '\n' + 1...0x1f => {
+                t.idx += 1;
+                tok.tag = .invalid_control;
                 tok.loc.end = t.idx;
                 return tok;
             },
@@ -539,8 +1113,29 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                 continue :state .start;
             },
             else => {
-                t.idx += 1;
-                continue :state .comment;
+                const len = if (src[t.idx] > 127) blk: {
+                    const len = std.unicode.utf8ByteSequenceLength(src[t.idx]) catch {
+                        if (t.first_invalid.start == 0) {
+                            t.first_invalid = .{
+                                .start = t.idx,
+                                .end = t.idx + 1,
+                            };
+                        }
+                        break :blk 1;
+                    };
+                    if (!std.unicode.utf8ValidateSlice(src[t.idx..][0..len])) {
+                        if (t.first_invalid.start == 0) {
+                            t.first_invalid = .{
+                                .start = t.idx,
+                                .end = t.idx + len,
+                            };
+                        }
+                    }
+
+                    break :blk len;
+                } else 1;
+                t.idx += len;
+                continue :state .comment_end;
             },
         },
         .invalid => switch (src[t.idx]) {
@@ -558,23 +1153,6 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
     }
 
     comptime unreachable;
-}
-
-fn finishNumber(t: Tokenizer, tok: *Token, src: [:0]const u8) void {
-    tok.loc.end = t.idx;
-    const n = tok.loc.slice(src);
-
-    _ = std.fmt.parseInt(i64, n, 0) catch {
-        _ = std.fmt.parseFloat(f32, n) catch {
-            tok.tag = .invalid;
-            return;
-        };
-
-        tok.tag = .float;
-        return;
-    };
-
-    tok.tag = .integer;
 }
 
 fn evenSlashes(str: []const u8) bool {
@@ -636,7 +1214,7 @@ test "basics" {
         \\.bar = false,
         \\.baz = { .bax = null },
     , &.{
-        .identifier, .eql, .bytes, .comma,
+        .identifier, .eql, .bytes_no_escapes, .comma,
         .identifier, .eql, .false, .comma,
         .identifier, .eql, .lb, .identifier, .eql, .null, .rb, .comma,
         .eof,
@@ -659,7 +1237,7 @@ test "comments are skipped" {
         \\// or even two
     ,
      &.{
-        .identifier, .eql, .bytes, .comma,
+        .identifier, .eql, .bytes_no_escapes, .comma,
         .identifier, .eql, .false, .comma,
         .identifier, .eql, .lb, .identifier, .eql, .null, .rb, .comma,
         .eof,
@@ -676,9 +1254,9 @@ test "invalid comments" {
         \\.baz = { "bax" : null },
     , &.{
         .invalid,
-        .identifier, .eql, .bytes, .comma,
+        .identifier, .eql, .bytes_no_escapes, .comma,
         .identifier, .eql, .false, .comma,
-        .identifier, .eql, .lb, .bytes, .colon, .null, .rb, .comma,
+        .identifier, .eql, .lb, .bytes_no_escapes, .colon, .null, .rb, .comma,
         .eof,
     }, true, .none);
     // zig fmt: on
@@ -688,7 +1266,7 @@ test "invalid comments" {
 test "invalid bytes" {
     try testCase(
         \\["a "b"]
-    , &.{ .lsb, .bytes, .invalid, .invalid, .eof }, true, .none);
+    , &.{ .lsb, .bytes_no_escapes, .invalid, .invalid, .eof }, true, .none);
 }
 
 test "want comments + trailing" {
@@ -715,7 +1293,7 @@ test "frontmatter" {
         \\.baz = .{ .bax = null },
         \\---
     , &.{
-        .identifier, .eql, .bytes, .comma,
+        .identifier, .eql, .bytes_no_escapes, .comma,
         .identifier, .eql, .false, .comma,
         .identifier, .eql, .dotlb, .identifier, .eql, .null, .rb, .comma,
         .eod,
@@ -734,7 +1312,7 @@ test "frontmatter newline" {
         \\.baz = .{ .bax = null },
         \\---
     , &.{
-        .identifier, .eql, .bytes, .comma,
+        .identifier, .eql, .bytes_no_escapes, .comma,
         .identifier, .eql, .false, .comma,
         .identifier, .eql, .dotlb, .identifier, .eql, .null, .rb, .comma,
         .eod,
@@ -757,14 +1335,14 @@ test "comment in array" {
         \\],
     , &.{
         .identifier, .eql, .lsb,
-        .bytes, .comma,
+        .bytes_no_escapes, .comma,
         .comment_line,
-        .bytes, .comma,
-        .bytes, .comma,
+        .bytes_no_escapes, .comma,
+        .bytes_no_escapes, .comma,
         .comment_line,
         .comment_line,
         .comment_line,
-        .bytes, .comma,
+        .bytes_no_escapes, .comma,
         .rsb, .comma,
         .eof,
     }, false, .none);
@@ -782,6 +1360,66 @@ test "special float values" {
         .identifier, .eql, .pos_inf, .comma,
         .identifier, .eql, .neg_inf, .comma,
         .identifier, .eql, .nan,
+        .eof,
+    }, false, .none);
+    // zig fmt: on
+}
+
+test "numeric literals" {
+    // zig fmt: off
+    try testCase(
+        \\.int1 = 0,
+        \\.int2 = 1,
+        \\.int3 = 1000,
+        \\.int4 = 1_000,
+        \\.int5 = 1_000_000,
+        \\.int6 = 0b0101,
+        \\.int7 = 0o777,
+        \\.int8 = 0xffffff42,
+        \\.float1 = 0.001,
+        \\.float2 = 0.0_0_1,
+        \\.float3 = 0.001e10,
+        \\.float4 = 0.001e+10,
+        \\.float5 = 0.001e-10,
+        \\.float6 = 0e10,
+        \\.float7 = 10e10,
+    , &.{
+        .identifier, .eql, .integer_dec, .comma,
+        .identifier, .eql, .integer_dec, .comma,
+        .identifier, .eql, .integer_dec, .comma,
+        .identifier, .eql, .integer_dec, .comma,
+        .identifier, .eql, .integer_dec, .comma,
+        .identifier, .eql, .integer_bin, .comma,
+        .identifier, .eql, .integer_oct, .comma,
+        .identifier, .eql, .integer_hex, .comma,
+        .identifier, .eql, .float, .comma,
+        .identifier, .eql, .float, .comma,
+        .identifier, .eql, .float, .comma,
+        .identifier, .eql, .float, .comma,
+        .identifier, .eql, .float, .comma,
+        .identifier, .eql, .float, .comma,
+        .identifier, .eql, .float, .comma,
+        .eof,
+    }, false, .none);
+    // zig fmt: on
+}
+// NOTE: invalid escape sequences still result in a bytes token
+test "string escapes" {
+    // zig fmt: off
+    try testCase(
+        \\.foo = "this is foo \\",
+        \\.bar = "this \" is bar",
+        \\.baz = "this is \xff \uaabb baz",
+        \\.invalid1 = "this is \xf wrong",
+        \\.invalid2 = "this is also \u123 wrong",
+        \\.invalid3 = "this is also also \z wrong",
+    , &.{
+        .identifier, .eql, .bytes_escapes_or_invalid, .comma,
+        .identifier, .eql, .bytes_escapes_or_invalid, .comma,
+        .identifier, .eql, .bytes_escapes_or_invalid, .comma,
+        .identifier, .eql, .bytes_escapes_or_invalid, .comma,
+        .identifier, .eql, .bytes_escapes_or_invalid, .comma,
+        .identifier, .eql, .bytes_escapes_or_invalid, .comma,
         .eof,
     }, false, .none);
     // zig fmt: on
